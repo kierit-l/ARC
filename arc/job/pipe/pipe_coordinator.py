@@ -81,6 +81,10 @@ class PipeCoordinator:
             server_list = [server_list]
         first_server = next((s for s in server_list if s in servers_dict), None)
         if first_server is not None and first_server != 'local':
+            logger.info(f'Not using the pipe for {tasks[0].engine} jobs: server '
+                        f'{first_server!r} is remote, and the pipe worker reads its job '
+                        f'payload from the orchestrator\'s local filesystem. Falling back '
+                        f'to per-job queue submission over SSH.')
             return False
         ref = tasks[0]
         return all(t.engine == ref.engine
