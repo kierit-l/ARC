@@ -13,6 +13,11 @@ import sys
 # Users should update the following server dictionary.
 # Instructions for RSA key generation can be found here:
 # https://www.digitalocean.com/community/tutorials/how-to-set-up-ssh-keys--2
+# 'key' is the path to the SSH *private* key to authenticate with, and is optional:
+# omit it to authenticate via a running ssh-agent (including a forwarded one) or via the
+# default '~/.ssh/id_*' key paths / an 'IdentityFile' entry in '~/.ssh/config'.
+# Set 'strict_host_key_checking': True on a server to refuse hosts absent from known_hosts
+# instead of only warning about them.
 # If ARC is being executed on a server, and ESS are available on that server, define a server named 'local',
 # for which only the cluster software and username are required.
 # servers = {
@@ -20,7 +25,6 @@ import sys
 #         'cluster_soft': 'OGE',  # Oracle Grid Engine (Sun Grin Engine)
 #         'address': 'pharos.mit.edu',
 #         'un': '<username>',
-#         'key': '/home/<username>/.ssh/known_hosts',
 #     },
 #     'rmg': {
 #         'cluster_soft': 'Slurm',  # Simple Linux Utility for Resource Management

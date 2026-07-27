@@ -64,7 +64,11 @@ class SSHClient(object):
         server (str): The server name as specified in ARCs's settings file under ``servers`` as a key.
         address (str): The server's address.
         un (str): The username to use on the server.
-        key (str): A path to a file containing the RSA SSH private key to the server.
+        key (str | None): A path to a file containing the SSH private key to the server.
+                          Optional: when it is not set (or set to an empty string), no explicit
+                          identity is offered and paramiko falls back to a running ssh-agent and
+                          then to the default key paths (``~/.ssh/id_*``), which is how
+                          agent-forwarded and ``IdentityFile``-configured setups authenticate.
         _ssh (paramiko.SSHClient): A high-level representation of a session with an SSH server.
         _sftp (paramiko.sftp_client.SFTPClient): SFTP client used to perform remote file operations.
     """
@@ -76,7 +80,7 @@ class SSHClient(object):
         self.server = server
         self.address = servers[server]['address']
         self.un = servers[server]['un']
-        self.key = servers[server]['key']
+        self.key = servers[server].get('key') or None
         self._sftp = None
         self._ssh = None
         logging.getLogger("paramiko").setLevel(logging.WARNING)
@@ -371,6 +375,12 @@ class SSHClient(object):
     def _connect(self) -> tuple[paramiko.sftp_client.SFTPClient, paramiko.SSHClient]:
         """
         Connect via paramiko, and open an SSH session as well as a SFTP session.
+
+        ``self.key`` is passed as paramiko's ``key_filename``, i.e. as the identity to
+        authenticate with. It may be ``None``, in which case paramiko looks for a running
+        ssh-agent and then for the default key paths; that is the only way an agent-forwarded
+        session or an ``IdentityFile`` from ``~/.ssh/config`` can be used, and it also avoids
+        paramiko raising on a configured key path that does not exist on this machine.
 
         Returns: tuple[paramiko.sftp_client.SFTPClient, paramiko.SSHClient]
             - An SFTP client used to perform remote file operations.

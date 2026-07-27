@@ -58,14 +58,10 @@ class TestSSHConnectHardening(unittest.TestCase):
         fake = mock.MagicMock()
         if connect_side_effect is not None:
             fake.connect.side_effect = connect_side_effect
-        client = ssh.SSHClient.__new__(ssh.SSHClient)
-        client.server = 'srv'
-        client.address = server_cfg['address']
-        client.un = server_cfg['un']
-        client.key = server_cfg['key']
         raised = None
         with mock.patch.object(ssh, 'servers', {'srv': server_cfg}), \
                 mock.patch.object(ssh.paramiko, 'SSHClient', return_value=fake):
+            client = ssh.SSHClient('srv')
             try:
                 client._connect()
             except BaseException as exc:  # BaseException: the point is that interrupts escape _connect()
@@ -113,6 +109,45 @@ class TestSSHConnectHardening(unittest.TestCase):
         self.assertIsInstance(raised, paramiko.SSHException)
         self.assertEqual(fake.connect.call_count, 2)
 
+
+class TestSSHOptionalKey(unittest.TestCase):
+    """``servers[...]['key']`` is optional, for ssh-agent / IdentityFile authentication."""
+
+    SERVER = {'address': 'host.example.edu', 'un': 'user', 'cluster_soft': 'PBS'}
+
+    def _client(self, server_cfg):
+        """Instantiate an SSHClient against ``server_cfg`` without touching the network."""
+        with mock.patch.object(ssh, 'servers', {'srv': server_cfg}):
+            return ssh.SSHClient('srv')
+
+    def _key_filename_used(self, server_cfg):
+        """Return the ``key_filename`` that _connect() hands to paramiko."""
+        fake = mock.MagicMock()
+        with mock.patch.object(ssh, 'servers', {'srv': server_cfg}), \
+                mock.patch.object(ssh.paramiko, 'SSHClient', return_value=fake):
+            ssh.SSHClient('srv')._connect()
+        return fake.connect.call_args.kwargs['key_filename']
+
+    def test_configured_key_is_stored(self):
+        """A configured key is still read off the server settings."""
+        self.assertEqual(self._client(dict(self.SERVER, key='/dev/null')).key, '/dev/null')
+
+    def test_configured_key_is_forwarded_as_key_filename(self):
+        """A configured key is offered to paramiko as the connection identity."""
+        self.assertEqual(self._key_filename_used(dict(self.SERVER, key='/dev/null')), '/dev/null')
+
+    def test_missing_key_does_not_raise(self):
+        """A server entry without a key must not raise a KeyError on instantiation."""
+        self.assertIsNone(self._client(dict(self.SERVER)).key)
+
+    def test_missing_key_is_not_offered_as_an_identity(self):
+        """Without a key, paramiko must be free to fall back to the agent and default keys."""
+        self.assertIsNone(self._key_filename_used(dict(self.SERVER)))
+
+    def test_empty_key_is_treated_as_unset(self):
+        """An empty key path is not a usable identity, and must not be handed to paramiko."""
+        self.assertIsNone(self._client(dict(self.SERVER, key='')).key)
+        self.assertIsNone(self._key_filename_used(dict(self.SERVER, key='')))
 
 
 if __name__ == '__main__':
