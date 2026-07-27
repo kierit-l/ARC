@@ -10,6 +10,7 @@ import logging
 import os
 
 from arc.common import read_yaml_file
+from arc.job.ssh_pool import reset_default_pool
 from arc.main import ARC
 
 
@@ -60,7 +61,13 @@ def main():
     if 'project_directory' not in input_dict or not input_dict['project_directory']:
         input_dict['project_directory'] = project_directory
     arc_object = ARC(**input_dict)
-    arc_object.execute()
+    try:
+        arc_object.execute()
+    finally:
+        # Close any SSHClients the connection pool opened for remote servers.
+        # In a finally so they are torn down cleanly on ctrl-C or an exception,
+        # not left to interpreter shutdown.
+        reset_default_pool()
 
 
 if __name__ == '__main__':
