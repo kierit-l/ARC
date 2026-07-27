@@ -377,16 +377,28 @@ class SSHClient(object):
             - A high-level representation of a session with an SSH server.
         """
         ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         ssh.load_system_host_keys()
+        # An unknown host key means either a first-ever connection or a machine-in-the-middle,
+        # and the two are indistinguishable from here. Warn by default rather than adding the
+        # key silently, so the event is at least visible in the log; set
+        # ``strict_host_key_checking: True`` on the server to refuse unknown hosts outright
+        # (secure, but a host must then be in known_hosts before ARC can reach it).
+        if servers[self.server].get('strict_host_key_checking', False):
+            ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
+        else:
+            ssh.set_missing_host_key_policy(paramiko.WarningPolicy())
         try:
             # If the server accepts the connection but the SSH daemon doesn't respond in
             # 15 seconds (default in paramiko) due to network congestion, faulty switches,
             # etc..., common solution is enlarging the timeout variable.
             ssh.connect(hostname=self.address, username=self.un, banner_timeout=200, key_filename=self.key)
-        except:
-            # This sometimes gives "SSHException: Error reading SSH protocol banner[Error 104] Connection reset by peer"
-            # Try again:
+        except (paramiko.SSHException, OSError) as e:
+            # This sometimes gives "SSHException: Error reading SSH protocol banner[Error 104]
+            # Connection reset by peer". Retry once, but only for transport-level failures:
+            # a bare ``except`` also swallowed KeyboardInterrupt/SystemExit, and discarded the
+            # first exception so a bad key or username surfaced as the retry's error instead.
+            logger.debug(f'First SSH connection attempt to {self.server} failed with '
+                         f'{type(e).__name__}: {e}. Retrying once.')
             ssh.connect(hostname=self.address, username=self.un, banner_timeout=200, key_filename=self.key)
         sftp = ssh.open_sftp()
         return sftp, ssh
