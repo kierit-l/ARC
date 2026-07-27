@@ -116,9 +116,12 @@ in a container.
 Host Key Verification
 ---------------------
 
-ARC loads the system host keys from paramiko's default locations, which on the ARC
-machine means ``~/.ssh/known_hosts`` (plus ``/etc/ssh/ssh_known_hosts``). This path
-is not configurable from ``settings.py``.
+ARC loads the system host keys from paramiko's default location, which is
+``~/.ssh/known_hosts`` on the machine running ARC, and nothing else. In particular
+``/etc/ssh/ssh_known_hosts`` is **not** read, even though the OpenSSH command line
+client reads it; paramiko's ``load_system_host_keys()`` consults the user file only,
+and silently ignores it if it cannot be read. The path is not configurable from
+``settings.py``.
 
 What happens when a host is *not* in ``known_hosts`` depends on the per-server
 ``strict_host_key_checking`` flag:
@@ -135,7 +138,10 @@ What happens when a host is *not* in ``known_hosts`` depends on the per-server
        so the warning is the only signal you get.
    * - ``True``
      - The connection is refused. The host must be present in ``known_hosts``
-       before ARC can reach it.
+       before ARC can reach it. Note that the refusal is not a fast failure: it
+       raises the same exception class as a transport error, so it feeds ARC's
+       24-hour connection retry loop and presents as a run that hangs. Seed
+       ``known_hosts`` first.
 
 .. code-block:: python
 
@@ -218,9 +224,24 @@ material enters the container:
 On macOS, Docker Desktop exposes the host agent at a fixed path, so use
 ``-v /run/host-services/ssh-auth.sock:/ssh-agent`` instead of ``$SSH_AUTH_SOCK``.
 
-``PUID``/``PGID`` remap the ``mambauser`` account to your host UID/GID. This is what
-makes the forwarded socket usable: an agent socket is owned by you and is not
-readable by an unrelated user.
+``PUID``/``PGID`` remap the ``mambauser`` account to your host UID/GID. This is not
+optional for agent forwarding, it is the mechanism: an agent socket is mode ``0600``
+and owned by you, so only a container user carrying your UID can open it.
+
+The entrypoint deliberately does **not** relax the socket's permissions to work
+around a missing remap. A bind mount shares the inode with the host, so doing that
+would make your real, live agent socket readable and writable by every other user on
+the machine, for as long as the agent runs - and because the entrypoint hands off
+with ``exec``, nothing would ever restore it. If you genuinely need that behaviour,
+set ``ARC_WIDEN_AGENT_SOCKET=1``; the entrypoint will then relax the mode, say
+exactly what it changed, and remind you to run ``chmod 600 "$SSH_AUTH_SOCK"`` on the
+host afterwards. Passing ``PUID``/``PGID`` is almost always the better answer.
+
+A note on stale sockets: if ``$SSH_AUTH_SOCK`` points at an agent that has since
+exited, Docker creates the missing bind-mount source rather than failing, leaving a
+root-owned directory at that path on your host. The entrypoint reports it as "not a
+socket" and continues without agent forwarding. The same applies to ``$HOME/.arc``
+if that directory does not exist.
 
 With a mounted key (fallback)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -367,14 +388,23 @@ file is at ``$HOME/.arc/settings.py`` and imports cleanly with
 Inside a container, check the mount target is ``/home/mambauser/.arc``.
 
 **The run appears to hang while connecting.** ARC retries a failed connection every
-60 seconds for 24 hours. A ``key`` pointing at a missing file, a wrong username, or
-a host that rejects the identity all look like this. The reason is logged at debug
-level for each attempt, and every tenth attempt is logged at info level.
+60 seconds, up to 1440 times, so a full 24 hours. A ``key`` pointing at a missing
+file, a wrong username, a host that rejects the identity, and a rejected host key
+under ``strict_host_key_checking`` all look the same from outside. The reason is
+reported on every attempt, but only every tenth attempt goes through the logger, at
+info level; the others are written straight to standard output, so look there as
+well as in the log if the run seems stuck.
 
 **Permission denied, or the forwarded agent is not usable.** Pass
 ``-e PUID=$(id -u) -e PGID=$(id -g)``. Without it the container user's UID does not
 match the owner of your mounts or of the agent socket, and the entrypoint will say
 so.
+
+**"cannot remap mambauser to uid/gid N".** The requested ID belongs to an account
+the container cannot safely displace - the superuser, or a system account reserved
+by the distribution. Ordinary, idle accounts are shared automatically, so this only
+appears for IDs below 1000. Drop the flag named in the message and mount ownership
+will fall back to the image's own ``mambauser`` IDs.
 
 **Host key refused.** The server sets ``strict_host_key_checking: True`` and the
 host is not in ``known_hosts``. Seed it with ``ssh-keyscan``, verify the

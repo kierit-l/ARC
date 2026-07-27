@@ -6,10 +6,15 @@
 #   <any command>     pass-through
 #   (no arguments)    interactive login shell
 #
+# Note that this service defines a `command`, and `docker compose run` falls back to it
+# whenever no command is given on the command line. Running the service with no arguments
+# therefore runs ARC, not the entrypoint's interactive shell; ask for a shell explicitly.
+#
 # Usage:
-#   ARC_INPUT=my_case/input.yml docker compose run --rm arc
-#   docker compose run --rm arc rmg my_case/input.py
-#   docker compose run --rm arc            # interactive shell
+#   ARC_INPUT=my_case/input.yml docker compose run --rm arc   # run ARC on that input
+#   docker compose run --rm arc                               # same, on ${ARC_INPUT:-input.yml}
+#   docker compose run --rm arc rmg my_case/input.py          # run RMG instead
+#   docker compose run --rm arc bash                          # interactive shell
 services:
   arc:
     image: ${ARC_IMAGE:-laxzal/arc:latest}
@@ -49,6 +54,10 @@ services:
       # SSH agent forwarding for remote job submission - keys never enter the container.
       # Falls back to /dev/null when no agent is running, which the entrypoint detects and
       # reports instead of failing. On macOS use /run/host-services/ssh-auth.sock instead.
+      # Beware a *stale* SSH_AUTH_SOCK, pointing at a socket of an agent that has since died:
+      # Docker creates any missing bind-mount source, so it will silently make a root-owned
+      # directory at that path on the host, and the entrypoint then reports a non-socket.
+      # The same applies to the ${HOME}/.arc source above if that directory does not exist.
       - ${SSH_AUTH_SOCK:-/dev/null}:/ssh-agent
       # Fallback for headless runs with no agent: mount your key material read-only, and point
       # the server's 'key' at the in-container path. Read-only is fine - ARC uses paramiko,

@@ -20,8 +20,9 @@ Usage:
     that the two cannot drift apart, and the tests pass a temporary directory.
 
 Exit codes:
-    0: the overlay is usable. Warnings may still have been printed.
-    1: the overlay is present but cannot be imported. The caller should abort.
+    0: the overlay is usable, or there is no ``settings.py`` to check. Warnings may still
+       have been printed.
+    1: ``settings.py`` is present but raised while being imported. The caller should abort.
 """
 
 import os
@@ -131,14 +132,28 @@ def main(arc_dir: str) -> int:
     Returns:
         int: 0 when the overlay is usable, 1 when it is present but unimportable.
     """
+    settings_path = os.path.join(arc_dir, 'settings.py')
+    if not os.path.isfile(settings_path):
+        warn(f'{settings_path} does not exist, so ARC will use its dummy server settings. '
+             f'Nothing to check.')
+        return 0
     try:
         local_settings = load_local_settings(arc_dir)
+    except ImportError:
+        traceback.print_exc()
+        print(f'preflight: error: {settings_path} could not be imported (traceback above).',
+              file=sys.stderr)
+        print('preflight: ARC catches exactly this error and carries on with its dummy server '
+              'settings, without printing anything, so the run is being stopped here instead.',
+              file=sys.stderr)
+        return 1
     except Exception:
         traceback.print_exc()
-        print(f'preflight: error: {arc_dir}/settings.py exists but could not be imported '
-              f'(traceback above).', file=sys.stderr)
-        print('preflight: ARC would silently ignore it and fall back to its dummy server '
-              'settings, so the run is being stopped here instead.', file=sys.stderr)
+        print(f'preflight: error: {settings_path} raised while being imported (traceback above).',
+              file=sys.stderr)
+        print('preflight: ARC tolerates only an ImportError here, so it would abort on this '
+              'too, a moment later and with nothing but the traceback. Fix the file and re-run.',
+              file=sys.stderr)
         return 1
     servers = getattr(local_settings, 'servers', None)
     if not isinstance(servers, dict) or not servers:

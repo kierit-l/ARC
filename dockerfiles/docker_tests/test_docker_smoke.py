@@ -7,7 +7,7 @@ import tempfile
 import pathlib
 import textwrap
 
-ENTRYWRAPPER = "/usr/local/bin/entrywrapper.sh"
+ENTRYWRAPPER = os.environ.get("ARC_ENTRYWRAPPER_PATH", "/usr/local/bin/entrywrapper.sh")
 PREFLIGHT = os.environ.get("ARC_PREFLIGHT_PATH", "/usr/local/bin/arc_preflight.py")
 ARC_SETTINGS_DIR = os.environ.get("ARC_SETTINGS_DIR", "/home/mambauser/.arc")
 
@@ -168,6 +168,60 @@ def test_entrywrapper_forwards_ssh_auth_sock_across_privilege_drop():
         "the entrypoint must pass SSH_AUTH_SOCK through the runuser privilege drop"
     assert "-u SSH_AUTH_SOCK" in text, \
         "the entrypoint must unset SSH_AUTH_SOCK when the forwarded socket is unusable"
+
+
+@pytest.mark.smoke
+def test_entrypoint_does_not_widen_the_agent_socket_unasked():
+    """Test that relaxing the agent socket's mode stays behind an explicit opt-in.
+
+    A bind-mounted socket shares its inode with the host, so a chmod here mutates the user's
+    real agent socket and is never restored, the entrypoint having handed off with exec.
+    """
+    text = pathlib.Path(ENTRYWRAPPER).read_text()
+    assert "ARC_WIDEN_AGENT_SOCKET" in text, \
+        "the opt-in guard for relaxing the agent socket's mode has gone missing"
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("chmod") and "sock" in stripped:
+            pytest.fail(f"unguarded chmod of the agent socket: {stripped}")
+
+
+@pytest.mark.smoke
+def test_forwarded_agent_socket_mode_is_left_alone():
+    """Test that a forwarded agent socket was not made accessible to other users.
+
+    Skipped unless an agent was forwarded, and when the widening was explicitly requested.
+    """
+    sock = os.environ.get("SSH_AUTH_SOCK")
+    if not sock:
+        pytest.skip("no SSH agent forwarded into the container")
+    if os.environ.get("ARC_WIDEN_AGENT_SOCKET") == "1":
+        pytest.skip("the socket mode was relaxed on explicit request")
+    mode = os.stat(sock).st_mode
+    assert not mode & stat.S_IWOTH, \
+        f"{sock} is world-writable; the entrypoint must not relax a bind-mounted agent socket"
+    assert not mode & stat.S_IROTH, \
+        f"{sock} is world-readable; the entrypoint must not relax a bind-mounted agent socket"
+
+
+@pytest.mark.smoke
+def test_container_user_matches_requested_puid():
+    """Test that PUID/PGID actually remapped the container user.
+
+    The base image ships an unused 'ubuntu' account at 1000:1000, which is what PUID/PGID ask
+    for on a typical Linux desktop, and a collision there used to abort the container.
+    Skipped when the container was started without the remap.
+    """
+    puid = os.environ.get("PUID")
+    pgid = os.environ.get("PGID")
+    if not puid and not pgid:
+        pytest.skip("container started without PUID/PGID")
+    if puid:
+        assert os.getuid() == int(puid), \
+            f"asked for PUID={puid} but running as uid {os.getuid()}"
+    if pgid:
+        assert os.getgid() == int(pgid), \
+            f"asked for PGID={pgid} but running as gid {os.getgid()}"
 
 
 @pytest.mark.smoke
@@ -335,7 +389,13 @@ def test_mounted_arc_settings_are_readable():
 @pytest.mark.skipif(not os.environ.get("ARC_SMOKE_SSH_HOST"),
                     reason="live remote cluster test; set ARC_SMOKE_SSH_HOST and ARC_SMOKE_SSH_USER to run")
 def test_live_remote_ssh_connection():
-    """Test an actual SSH connection to a remote cluster. Requires a live server, opt-in only."""
+    """Test an actual SSH connection to a remote cluster. Requires a live server, opt-in only.
+
+    No missing-host-key policy is set, so paramiko's default RejectPolicy applies and the host
+    must already be in /home/mambauser/.ssh/known_hosts. Seed it first, e.g. by mounting the
+    host's file or running ssh-keyscan, or the test fails on the host key rather than on the
+    connection it means to exercise.
+    """
     code = r"""
 import os
 import paramiko

@@ -37,6 +37,15 @@ rw_by_mambauser() {
 # Make a forwarded SSH agent socket usable after the privilege drop, or disable it.
 # Sets SSH_AUTH_SOCK to "" when the socket cannot be used, so the SSH client falls back to
 # key files instead of failing against a socket it cannot open.
+#
+# The supported way to gain access is the PUID/PGID remap above: an agent socket is mode 0600
+# and owned by the host user, so a container user with that same uid can open it and nothing
+# needs changing. Widening the socket's mode is NOT done by default. The bind mount shares the
+# inode with the host, so `chmod o+rw` mutates the user's real, live agent socket, making it
+# readable and writable by every other user on the host for as long as their agent runs. The
+# entrypoint cannot undo it either: it hands off with `exec`, so no EXIT trap would ever fire.
+# That contradicts the rule applied to bind-mounted paths everywhere else in this file, so it
+# is available only on explicit request via ARC_WIDEN_AGENT_SOCKET=1, and says what it did.
 prepare_ssh_agent_socket() {
   local sock="${SSH_AUTH_SOCK:-}"
   if [[ -z "$sock" ]]; then
@@ -51,14 +60,19 @@ prepare_ssh_agent_socket() {
   if rw_by_mambauser "$sock"; then
     return 0
   fi
-  # Widen the mode rather than chown-ing: the socket belongs to the host user, and taking
-  # ownership of it would lock them out of their own agent. The socket's directory on the
-  # host is 0700, so this does not expose the agent there.
-  if chmod o+rw "$sock" 2>/dev/null && rw_by_mambauser "$sock"; then
-    return 0
+  if [[ "${ARC_WIDEN_AGENT_SOCKET:-0}" == "1" ]]; then
+    if chmod o+rw "$sock" && rw_by_mambauser "$sock"; then
+      warn "ARC_WIDEN_AGENT_SOCKET=1: relaxed the mode of the agent socket '$sock' to $(stat -c %a "$sock")."
+      warn "this changed the socket ON THE HOST, where it is now readable and writable by any"
+      warn "local user, and it is NOT restored when this container exits."
+      warn "restore it yourself afterwards with:  chmod 600 \"\$SSH_AUTH_SOCK\""
+      return 0
+    fi
+    warn "ARC_WIDEN_AGENT_SOCKET=1 was set, but relaxing the mode did not make '$sock' usable."
   fi
   warn "the forwarded SSH agent socket '$sock' is not accessible to mambauser (uid $(id -u mambauser))."
-  warn "re-run with  -e PUID=\$(id -u) -e PGID=\$(id -g)  so the container user matches the socket owner."
+  warn "re-run with  -e PUID=\$(id -u) -e PGID=\$(id -g)  so the container user matches the socket's owner;"
+  warn "that is the supported fix and it leaves the socket on the host untouched."
   warn "continuing without agent forwarding."
   SSH_AUTH_SOCK=""
 }
@@ -124,27 +138,86 @@ preflight_arc_settings() {
   fi
 }
 
+# Highest ID reserved for system accounts on Debian/Ubuntu. Sharing one of those with
+# mambauser would hand it that account's file access, so such a collision stays fatal.
+SYSTEM_ID_MAX=999
+
+# True when a running process belongs to the given real UID (or GID, with field "Gid:").
+# Read from /proc rather than via ps, which the image does not install.
+id_has_running_process() {
+  local field="$1" id="$2"
+  [[ -r /proc/1/status ]] || return 1
+  awk -v field="$field:" -v want="$id" \
+      '$1 == field && $2 == want { found = 1 } END { exit !found }' /proc/[0-9]*/status 2>/dev/null
+}
+
+# Explain an ID collision that must stay fatal, naming the flag to drop. Always returns 1.
+refuse_remap() {
+  local kind="$1" id="$2" holder="$3" reason="$4" var
+  var="P${kind^^}"
+  echo "Error: cannot remap mambauser to $kind $id: it is already held by '$holder', $reason." >&2
+  echo "Drop  -e $var=$id  to keep mambauser's built-in IDs, or pass an unused ID instead." >&2
+  echo "Bind-mounted files would then be owned by uid $(id -u mambauser)/gid $(id -g mambauser)." >&2
+  return 1
+}
+
+# Decide whether a requested ID that another account already holds may be shared with
+# mambauser. Sharing is safe for an ordinary, idle account: file permissions are numeric, so
+# mambauser gets exactly the access the bind mounts need, and nothing is deleted or renamed.
+may_share_id() {
+  local kind="$1" id="$2" holder="$3" field="$4"
+  if [[ "$id" -eq 0 ]]; then
+    refuse_remap "$kind" "$id" "$holder" "the superuser"
+    return 1
+  fi
+  if [[ "$id" -le "$SYSTEM_ID_MAX" ]]; then
+    refuse_remap "$kind" "$id" "$holder" "a system account reserved by the distribution"
+    return 1
+  fi
+  if id_has_running_process "$field" "$id"; then
+    refuse_remap "$kind" "$id" "$holder" "an account with running processes"
+    return 1
+  fi
+  warn "$kind $id is also held by the idle account '$holder'; sharing it with mambauser."
+  return 0
+}
+
 # 0) If root, optionally remap mambauser UID/GID for bind mounts, then drop privileges.
+#
+# A collision here used to be fatal outright. The base image ships an unused 'ubuntu' account at
+# 1000:1000, which is exactly what `-e PUID=$(id -u) -e PGID=$(id -g)` asks for on a typical
+# Linux desktop, so that rule aborted the container for most users. The Dockerfile now removes
+# that account, but the collision can return from a rebased base image or a derived one, so it
+# is also handled here instead of trusting the image alone.
 if [[ "$(id -u)" -eq 0 ]]; then
   if [[ -n "${PGID:-}" ]]; then
-    existing_group=""
-    if getent group "$PGID" >/dev/null; then
-      existing_group="$(getent group "$PGID" | cut -d: -f1)"
+    current_gid="$(id -g mambauser)"
+    if [[ "$PGID" != "$current_gid" ]]; then
+      existing_group=""
+      if getent group "$PGID" >/dev/null; then
+        existing_group="$(getent group "$PGID" | cut -d: -f1)"
+      fi
+      if [[ -n "$existing_group" && "$existing_group" != "mambauser" ]]; then
+        may_share_id gid "$PGID" "$existing_group" Gid || exit 1
+        groupmod -o -g "$PGID" mambauser
+      else
+        groupmod -g "$PGID" mambauser
+      fi
     fi
-    if [[ -n "$existing_group" && "$existing_group" != "mambauser" ]]; then
-      echo "Error: requested PGID '$PGID' is already in use by group '$existing_group', cannot remap mambauser group." >&2
-      exit 1
-    fi
-    groupmod -g "$PGID" mambauser
   fi
   if [[ -n "${PUID:-}" ]]; then
     current_uid="$(id -u mambauser)"
     if [[ "$PUID" != "$current_uid" ]]; then
+      existing_user=""
       if getent passwd "$PUID" >/dev/null; then
-        echo "Error: Cannot remap mambauser to UID '$PUID' because it is already in use by another user." >&2
-        exit 1
+        existing_user="$(getent passwd "$PUID" | cut -d: -f1)"
       fi
-      usermod -u "$PUID" mambauser
+      if [[ -n "$existing_user" && "$existing_user" != "mambauser" ]]; then
+        may_share_id uid "$PUID" "$existing_user" Uid || exit 1
+        usermod -o -u "$PUID" mambauser
+      else
+        usermod -u "$PUID" mambauser
+      fi
     fi
   fi
 
