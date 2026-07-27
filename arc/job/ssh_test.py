@@ -111,7 +111,7 @@ class TestSSHConnectHardening(unittest.TestCase):
 
 
 class TestSSHOptionalKey(unittest.TestCase):
-    """``servers[...]['key']`` is optional, for ssh-agent / IdentityFile authentication."""
+    """``servers[...]['key']`` is optional, for ssh-agent and default-key-path authentication."""
 
     SERVER = {'address': 'host.example.edu', 'un': 'user', 'cluster_soft': 'PBS'}
 

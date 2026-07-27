@@ -67,8 +67,8 @@ class SSHClient(object):
         key (str | None): A path to a file containing the SSH private key to the server.
                           Optional: when it is not set (or set to an empty string), no explicit
                           identity is offered and paramiko falls back to a running ssh-agent and
-                          then to the default key paths (``~/.ssh/id_*``), which is how
-                          agent-forwarded and ``IdentityFile``-configured setups authenticate.
+                          then to the default key paths (``~/.ssh/id_rsa``, ``~/.ssh/id_ecdsa``,
+                          ``~/.ssh/id_ed25519``), which is how agent-based setups authenticate.
         _ssh (paramiko.SSHClient): A high-level representation of a session with an SSH server.
         _sftp (paramiko.sftp_client.SFTPClient): SFTP client used to perform remote file operations.
     """
@@ -379,8 +379,12 @@ class SSHClient(object):
         ``self.key`` is passed as paramiko's ``key_filename``, i.e. as the identity to
         authenticate with. It may be ``None``, in which case paramiko looks for a running
         ssh-agent and then for the default key paths; that is the only way an agent-forwarded
-        session or an ``IdentityFile`` from ``~/.ssh/config`` can be used, and it also avoids
-        paramiko raising on a configured key path that does not exist on this machine.
+        session can be used, and it also avoids paramiko raising on a configured key path that
+        does not exist on this machine.
+
+        Note that ARC never parses ``~/.ssh/config``: paramiko only does so when an application
+        builds a ``paramiko.SSHConfig`` itself, and ARC does not. Directives such as
+        ``IdentityFile``, ``ProxyJump`` and ``ProxyCommand`` therefore have no effect here.
 
         Returns: tuple[paramiko.sftp_client.SFTPClient, paramiko.SSHClient]
             - An SFTP client used to perform remote file operations.
