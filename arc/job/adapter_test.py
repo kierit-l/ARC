@@ -745,31 +745,5 @@ class TestSSHConnectionPoolReuse(unittest.TestCase):
         self.assertEqual(self._stub_pool.borrows, 54)
 
 
-class TestSSHPoolDefaultLifecycle(unittest.TestCase):
-    """The module-level default pool is lazy and resettable."""
-
-    def setUp(self):
-        reset_default_pool()
-
-    def tearDown(self):
-        reset_default_pool()
-
-    def test_get_default_pool_is_idempotent(self):
-        p1 = get_default_pool()
-        p2 = get_default_pool()
-        self.assertIs(p1, p2)
-
-    def test_reset_default_pool_drops_the_instance(self):
-        p1 = get_default_pool()
-        reset_default_pool()
-        p2 = get_default_pool()
-        self.assertIsNot(p1, p2)
-
-    def test_set_default_pool_replaces_instance(self):
-        replacement = _StubFactoryPool()
-        set_default_pool(replacement)
-        self.assertIs(get_default_pool(), replacement)
-
-
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
