@@ -8,6 +8,39 @@ import pathlib
 import textwrap
 
 ENTRYWRAPPER = "/usr/local/bin/entrywrapper.sh"
+PREFLIGHT = os.environ.get("ARC_PREFLIGHT_PATH", "/usr/local/bin/arc_preflight.py")
+ARC_SETTINGS_DIR = os.environ.get("ARC_SETTINGS_DIR", "/home/mambauser/.arc")
+
+REMOTE_SETTINGS = """\
+servers = {
+    'smoke_cluster': {
+        'cluster_soft': 'Slurm',
+        'address': 'login.smoke-cluster.invalid',
+        'un': 'smoke_user',
+    },
+}
+"""
+
+
+def run_in_arc_env(code, env=None):
+    """Run a snippet in arc_env through a login shell, never in this pytest process.
+
+    ARC's ~/.arc overlay is loaded at import time and some ARC branches disable it outright
+    while pytest is loaded, so any test of the overlay has to cross a process boundary to
+    keep testing what it claims to test.
+    """
+    full_env = dict(os.environ)
+    full_env.update(env or {})
+    cmd = ["bash", "-lc", f"micromamba run -n arc_env python - <<'PY'\n{code}\nPY"]
+    return subprocess.run(cmd, capture_output=True, text=True, env=full_env)
+
+
+def run_preflight(arc_dir, env=None):
+    """Run the entrypoint's settings pre-flight check against ``arc_dir``."""
+    full_env = dict(os.environ)
+    full_env.update(env or {})
+    cmd = ["bash", "-lc", f"micromamba run -n arc_env python {PREFLIGHT} {arc_dir}"]
+    return subprocess.run(cmd, capture_output=True, text=True, env=full_env)
 
 
 @pytest.mark.smoke
@@ -159,6 +192,143 @@ def test_forwarded_ssh_agent_socket_is_usable():
     assert stat.S_ISSOCK(os.stat(sock).st_mode), f"SSH_AUTH_SOCK={sock} is not a socket"
     assert os.access(sock, os.R_OK | os.W_OK), \
         f"{sock} is not accessible to the container user; re-run with -e PUID=$(id -u) -e PGID=$(id -g)"
+
+
+@pytest.mark.smoke
+def test_arc_settings_overlay_is_loaded():
+    """Test that a ~/.arc/settings.py replaces ARC's dummy servers."""
+    code = r"""
+from arc.imports import settings
+print('SERVERS', sorted(settings['servers']))
+"""
+    with tempfile.TemporaryDirectory() as td:
+        arc_dir = pathlib.Path(td, ".arc")
+        arc_dir.mkdir()
+        (arc_dir / "settings.py").write_text(REMOTE_SETTINGS)
+        p = run_in_arc_env(code, env={"HOME": td})
+        assert p.returncode == 0, p.stderr
+        assert "smoke_cluster" in p.stdout, p.stdout
+        assert "server1" not in p.stdout, "the repository's dummy servers were not replaced"
+
+
+@pytest.mark.smoke
+def test_arc_submit_overlay_is_loaded():
+    """Test that a ~/.arc/submit.py replaces the repository's submit templates.
+
+    submit.py carries the cluster's PBS/Slurm templates, so a remote run depends on this
+    mount just as much as on settings.py.
+    """
+    code = r"""
+from arc.imports import submit_scripts
+print('TEMPLATE', submit_scripts.get('smoke_cluster', {}).get('gaussian'))
+"""
+    with tempfile.TemporaryDirectory() as td:
+        arc_dir = pathlib.Path(td, ".arc")
+        arc_dir.mkdir()
+        (arc_dir / "submit.py").write_text(
+            "submit_scripts = {'smoke_cluster': {'gaussian': 'SMOKE-TEMPLATE'}}\n")
+        p = run_in_arc_env(code, env={"HOME": td})
+        assert p.returncode == 0, p.stderr
+        assert "TEMPLATE SMOKE-TEMPLATE" in p.stdout, p.stdout
+
+
+@pytest.mark.smoke
+def test_arc_ignores_an_unimportable_settings_overlay():
+    """Test the failure mode the entrypoint pre-flight exists to catch.
+
+    ARC swallows an ImportError from ~/.arc/settings.py and falls back to its dummy servers
+    without a word. If this ever stops being true the pre-flight can be relaxed, so assert it
+    rather than assume it.
+    """
+    code = r"""
+from arc.imports import settings
+print('ADDRESS', settings['servers'].get('server1', {}).get('address'))
+"""
+    with tempfile.TemporaryDirectory() as td:
+        arc_dir = pathlib.Path(td, ".arc")
+        arc_dir.mkdir()
+        (arc_dir / "settings.py").write_text(
+            "import a_module_that_is_not_installed\n" + REMOTE_SETTINGS)
+        p = run_in_arc_env(code, env={"HOME": td})
+        assert p.returncode == 0, p.stderr
+        assert "ADDRESS server1.host.edu" in p.stdout, \
+            f"expected a silent fallback to the dummy servers, got: {p.stdout}"
+
+
+@pytest.mark.smoke
+def test_preflight_accepts_a_usable_settings_overlay():
+    """Test that the pre-flight passes a settings overlay that imports cleanly."""
+    with tempfile.TemporaryDirectory() as td:
+        pathlib.Path(td, "settings.py").write_text(REMOTE_SETTINGS)
+        p = run_preflight(td, env={"SSH_AUTH_SOCK": "/ssh-agent"})
+        assert p.returncode == 0, p.stderr
+
+
+@pytest.mark.smoke
+def test_preflight_rejects_an_unimportable_settings_overlay():
+    """Test that a settings overlay ARC would silently drop is reported as fatal."""
+    with tempfile.TemporaryDirectory() as td:
+        pathlib.Path(td, "settings.py").write_text(
+            "import a_module_that_is_not_installed\n" + REMOTE_SETTINGS)
+        p = run_preflight(td)
+        assert p.returncode == 1, f"expected a fatal pre-flight, got {p.returncode}: {p.stdout}"
+        assert "could not be imported" in p.stderr, p.stderr
+        assert "dummy server settings" in p.stderr, p.stderr
+
+
+@pytest.mark.smoke
+def test_preflight_warns_about_a_key_that_is_missing_in_the_container():
+    """Test that a 'key' pointing outside the container is reported, but is not fatal.
+
+    A server that is configured but unused in this run must not abort it.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        pathlib.Path(td, "settings.py").write_text(REMOTE_SETTINGS.replace(
+            "'un': 'smoke_user',", "'un': 'smoke_user',\n        'key': '/no/such/key',"))
+        p = run_preflight(td)
+        assert p.returncode == 0, p.stderr
+        assert "/no/such/key" in p.stderr, p.stderr
+
+
+@pytest.mark.smoke
+def test_preflight_accepts_a_server_without_a_key():
+    """Test that omitting 'key' is accepted when an agent is forwarded.
+
+    This is the preferred remote-submission setup: no key file exists in the container at all,
+    and paramiko authenticates through the forwarded agent.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        pathlib.Path(td, "settings.py").write_text(REMOTE_SETTINGS)
+        p = run_preflight(td, env={"SSH_AUTH_SOCK": "/ssh-agent"})
+        assert p.returncode == 0, p.stderr
+        assert "sets no 'key'" not in p.stderr, p.stderr
+
+
+@pytest.mark.smoke
+def test_preflight_warns_when_strict_host_key_checking_has_no_known_hosts():
+    """Test that strict host key checking without a seeded known_hosts is reported."""
+    with tempfile.TemporaryDirectory() as td:
+        pathlib.Path(td, "settings.py").write_text(REMOTE_SETTINGS.replace(
+            "'un': 'smoke_user',", "'un': 'smoke_user',\n        'strict_host_key_checking': True,"))
+        p = run_preflight(td, env={"HOME": td, "SSH_AUTH_SOCK": "/ssh-agent"})
+        assert p.returncode == 0, p.stderr
+        assert "known_hosts" in p.stderr, p.stderr
+
+
+@pytest.mark.smoke
+def test_mounted_arc_settings_are_readable():
+    """Test that a mounted ~/.arc is readable by the container user.
+
+    Skipped when nothing is mounted there, which is the case for local-only runs.
+    """
+    settings_file = pathlib.Path(ARC_SETTINGS_DIR, "settings.py")
+    if not settings_file.is_file():
+        pytest.skip(f"no settings overlay mounted at {ARC_SETTINGS_DIR}")
+    assert os.access(settings_file, os.R_OK), \
+        f"{settings_file} is not readable by the container user; " \
+        f"re-run with -e PUID=$(id -u) -e PGID=$(id -g)"
+    p = run_preflight(ARC_SETTINGS_DIR)
+    assert p.returncode == 0, f"the mounted settings overlay is unusable:\n{p.stderr}"
 
 
 @pytest.mark.smoke

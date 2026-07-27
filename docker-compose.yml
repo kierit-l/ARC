@@ -30,16 +30,32 @@ services:
       # this variable across its privilege drop; if nothing is forwarded it warns and
       # continues without an agent.
       - SSH_AUTH_SOCK=/ssh-agent
+      # The ~/.arc overlay below is mounted read-only, so keep Python from trying to drop
+      # __pycache__ next to it. Python ignores the failure, but the attempt is pointless.
+      - PYTHONDONTWRITEBYTECODE=1
     volumes:
       # Working directory: inputs are read from here and all ARC/RMG output lands here.
       - ${ARC_WORKDIR:-.}:/work
-      # ARC personal settings (settings.py / submit.py / inputs.py), read-only.
+      # ARC personal settings, read-only. ARC reads settings.py, submit.py and inputs.py from
+      # here; submit.py in particular holds the cluster's PBS/Slurm submit templates, so a
+      # remote run needs this mount as much as it needs the SSH material below.
+      # Each file replaces the repository default for the top-level names it defines - the
+      # overlay is a name-level replacement, not a deep merge - and note that ARC forces
+      # global_ess_settings to None whenever a local settings.py exists unless that file
+      # defines a truthy value of its own.
+      # The entrypoint refuses to start ARC if this settings.py cannot be imported, because
+      # ARC itself would ignore it silently and fall back to its dummy servers.
       - ${HOME}/.arc:/home/mambauser/.arc:ro
       # SSH agent forwarding for remote job submission - keys never enter the container.
       # Falls back to /dev/null when no agent is running, which the entrypoint detects and
       # reports instead of failing. On macOS use /run/host-services/ssh-auth.sock instead.
       - ${SSH_AUTH_SOCK:-/dev/null}:/ssh-agent
-      # Fallback for headless runs with no agent: mount your key material read-only.
-      # Read-only is fine - ARC uses paramiko, which does not enforce 0600 on key files.
+      # Fallback for headless runs with no agent: mount your key material read-only, and point
+      # the server's 'key' at the in-container path. Read-only is fine - ARC uses paramiko,
+      # which does not enforce 0600 on key files.
       # - ${HOME}/.ssh:/home/mambauser/.ssh:ro
+      # Host keys. paramiko reads them from its default location, so the target path must be
+      # exactly this one. Required for servers with 'strict_host_key_checking': True, which
+      # refuse any host that is not listed here; without it, unknown hosts are only warned about.
+      # - ${HOME}/.ssh/known_hosts:/home/mambauser/.ssh/known_hosts:ro
     command: ["arc", "${ARC_INPUT:-input.yml}"]

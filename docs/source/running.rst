@@ -129,8 +129,8 @@ Run over SSH
 ------------
 
 Use SSH mode when ARC runs on your workstation but submits jobs on one or more
-remote servers. Configure each remote server with ``address``, ``un``, and
-``key``, then route ESS names to those servers:
+remote servers. Configure each remote server with ``address`` and ``un``, then
+route ESS names to those servers:
 
 .. code-block:: python
 
@@ -139,7 +139,6 @@ remote servers. Configure each remote server with ``address``, ``un``, and
            'cluster_soft': 'Slurm',
            'address': 'login.cluster.edu',
            'un': 'my_user',
-           'key': '/home/my_user/.ssh/id_rsa',
        },
    }
 
@@ -147,6 +146,22 @@ remote servers. Configure each remote server with ``address``, ``un``, and
        'gaussian': 'cluster_a',
        'molpro': 'cluster_a',
    }
+
+With no ``key`` in the entry, ARC authenticates through a running ssh-agent and
+then through the default key paths, so ``ssh-add ~/.ssh/id_ed25519`` is all that is
+needed. To point at a specific private key instead, add
+``'key': '/home/my_user/.ssh/id_ed25519'``; the path is read on the machine running
+ARC and must name the private key.
+
+A host that is absent from ``~/.ssh/known_hosts`` is warned about but still
+connected to. Add ``'strict_host_key_checking': True`` to a server entry to refuse
+unknown hosts instead.
+
+ARC does not read ``~/.ssh/config``, so every connection detail has to be given in
+the server entry, and jump hosts (``ProxyJump``/``ProxyCommand``) are not supported.
+
+See :ref:`remote_submission` for authentication, host key verification, and remote
+submission from the Docker image.
 
 Run on HPC
 ----------
