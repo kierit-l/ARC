@@ -222,7 +222,13 @@ class OrcaNEBAdapter(OrcaAdapter):
         input_dict['cpus'] = self.cpu_cores
         input_dict['charge'] = self.charge
         input_dict['multiplicity'] = self.multiplicity
-        input_dict['abs_path'] = self.local_path
+        # The NEB xyz files are read by Orca on whichever machine the job runs on. For a remote
+        # server they are uploaded to remote_path (see set_files below), and self.local_path
+        # names a directory that only exists on the machine running ARC. Mirror the path choice
+        # JobAdapter already makes for the pipe payload (arc/job/adapter.py, "pwd").
+        input_dict['abs_path'] = (self.remote_path
+                                  if self.server is not None and self.server.lower() != 'local'
+                                  else self.local_path)
 
         # NEB specific parameters
         neb_settings = orca_neb_settings.get('keyword', {})
