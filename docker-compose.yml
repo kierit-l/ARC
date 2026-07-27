@@ -1,16 +1,45 @@
-version: '3.8'
+# ARC / RMG container.
+#
+# The image entrypoint is dockerfiles/entrywrapper.sh, which accepts:
+#   arc <input.yml>   run ARC in arc_env
+#   rmg <input.py>    run RMG in rmg_env
+#   <any command>     pass-through
+#   (no arguments)    interactive login shell
+#
+# Usage:
+#   ARC_INPUT=my_case/input.yml docker compose run --rm arc
+#   docker compose run --rm arc rmg my_case/input.py
+#   docker compose run --rm arc            # interactive shell
 services:
-  rmg_container:
-    image: laxzal/arc:latest
+  arc:
+    image: ${ARC_IMAGE:-laxzal/arc:latest}
     platform: linux/amd64
-    container_name: rmg_container
-    volumes:
-    # Mount a local directory to the container. Replace <local_path_to_mount> with your actual local directory path.
-    # Ensure to use absolute paths. Examples of directory formats for different operating systems:
-    # Windows: C:/Users/YourUsername/Documents/MyFolder
-    # macOS: /Users/YourUsername/Documents/MyFolder
-    # Linux: /home/YourUsername/Documents/MyFolder
-      - <path-to-local-folder>:/home/rmguser/KMClass
+    # Uncomment to build the image from this repository instead of pulling it.
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    working_dir: /work
+    stdin_open: true
+    tty: true
     environment:
-    # Set the mode of the container. Replace with either "interactive" or "non-interactive".
-      - CONTAINER_MODE=interactive
+      # Remap the in-container mambauser account to your host UID/GID so files written to
+      # the bind mounts below are owned by you, and so mounts owned by you stay readable.
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      # Path of the forwarded SSH agent socket *inside* the container. The entrypoint keeps
+      # this variable across its privilege drop; if nothing is forwarded it warns and
+      # continues without an agent.
+      - SSH_AUTH_SOCK=/ssh-agent
+    volumes:
+      # Working directory: inputs are read from here and all ARC/RMG output lands here.
+      - ${ARC_WORKDIR:-.}:/work
+      # ARC personal settings (settings.py / submit.py / inputs.py), read-only.
+      - ${HOME}/.arc:/home/mambauser/.arc:ro
+      # SSH agent forwarding for remote job submission - keys never enter the container.
+      # Falls back to /dev/null when no agent is running, which the entrypoint detects and
+      # reports instead of failing. On macOS use /run/host-services/ssh-auth.sock instead.
+      - ${SSH_AUTH_SOCK:-/dev/null}:/ssh-agent
+      # Fallback for headless runs with no agent: mount your key material read-only.
+      # Read-only is fine - ARC uses paramiko, which does not enforce 0600 on key files.
+      # - ${HOME}/.ssh:/home/mambauser/.ssh:ro
+    command: ["arc", "${ARC_INPUT:-input.yml}"]

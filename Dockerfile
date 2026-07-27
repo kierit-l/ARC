@@ -83,6 +83,7 @@ RUN apt-get update && \
         ca-certificates \
         nano \
         make \
+        openssh-client \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 USER mambauser
 
@@ -97,6 +98,9 @@ COPY --chown=mambauser:mambauser dockerfiles/docker_tests /home/mambauser/Code/A
 COPY --chmod=755  dockerfiles/entrywrapper.sh  /usr/local/bin/entrywrapper.sh
 COPY --chmod=644  dockerfiles/aliases.sh       /etc/profile.d/aliases.sh
 COPY --chmod=755  dockerfiles/aliases_print.sh /usr/local/bin/aliases
+# Mount point for the user's SSH material (agent socket or read-only key/known_hosts mounts)
+RUN mkdir -p /home/mambauser/.ssh && chmod 700 /home/mambauser/.ssh
+
 RUN touch /home/mambauser/.bashrc && \
     grep -qxF 'source /etc/profile.d/aliases.sh' /home/mambauser/.bashrc || \
     echo 'source /etc/profile.d/aliases.sh' >> /home/mambauser/.bashrc
