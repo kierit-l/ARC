@@ -15,16 +15,16 @@ import numpy as np
 
 import arc.checks.nmd as nmd
 from arc.checks.ts import check_ts
-from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_coords
+from arc.common import ARC_PATH, ARC_TESTING_PATH, get_element_mass
 from arc.job.factory import job_factory
 from arc.level import Level
 from arc.molecule import Molecule
-from arc.parser.parser import parse_normal_mode_displacement
+from arc.parser.parser import parse_geometry, parse_normal_mode_displacement
 from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler
 from arc.species.species import ARCSpecies
-from arc.species.converter import check_xyz_dict
-from arc.species.vectors import rotate_vector
+from arc.species.converter import check_xyz_dict, xyz_to_np_array
+from arc.species.vectors import get_vector_length, rotate_vector
 
 
 class TestNMD(unittest.TestCase):
@@ -116,21 +116,6 @@ class TestNMD(unittest.TestCase):
                                          H       1.142454   -0.914148    1.088425""")
         cls.rxn_2.ts_species = ARCSpecies(label='TS2', is_ts=True, xyz=cls.ts_2_xyz)
         cls.freq_log_path_2 = os.path.join(ARC_TESTING_PATH, 'freq', 'HO2+N2H4_H2O2+N2H3_freq.out')
-
-        cls.displaced_xyz_3 = ({'symbols': ('C', 'N', 'H', 'H', 'H', 'H'), 'isotopes': (13, 14, 1, 1, 1, 1),
-                                'coords': ((1.09466418610, 0.4027481525, -0.40679594165),
-                                           (-0.6039793084, 0.6637270105, 0.16071541725),
-                                           (-1.4226865648, -0.4973210697, -0.221361463275),
-                                           (-0.4993010635, 0.6531020442, 1.102877567075),
-                                           (-2.2115796924, -0.4529256762, 0.4646468697),
-                                           (-1.8113671395, -0.3268900681, -1.2171690426))},
-                               {'symbols': ('C', 'N', 'H', 'H', 'H', 'H'), 'isotopes': (13, 14, 1, 1, 1, 1),
-                                'coords': ((0.22863878110, 0.4027481525, -0.56268051455),
-                                           (-0.6039793084, 0.6637270105, -0.026387990250000007),
-                                           (-1.4226865648, -0.4973210697, -0.22638098772499998),
-                                           (-0.4993010635, 0.6531020442, 1.0677408959249999),
-                                           (-2.2115796924, -0.4529256762, 0.3642563807),
-                                           (-1.8113671395, -0.3268900681, -1.076622358))})
 
         cls.ts_xyz_2 = """C       -1.278012   -0.190724   -0.025183
                           C        0.041522    0.515907    0.026225
@@ -722,7 +707,11 @@ class TestNMD(unittest.TestCase):
                                    6: [5, 6]})
 
     def test_get_weights_from_xyz(self):
-        """Test the get_weights_from_xyz() function."""
+        """Test the get_weights_from_xyz() function.
+
+        The weights it returns are applied to the compared bond lengths, not to the normal mode
+        displacement, which is Cartesian.
+        """
         weights = nmd.get_weights_from_xyz(xyz=self.xyz_1, weights=False)
         np.testing.assert_array_equal(weights, np.array([[1], [1], [1], [1], [1], [1]]))
 
@@ -746,7 +735,7 @@ class TestNMD(unittest.TestCase):
         xyzs = nmd.get_displaced_xyzs(xyz=self.ts_2_xyz,
                                       amplitude=0.25,
                                       normal_mode_disp=normal_mode_disp[0],
-                                      weights=weights,
+
                                       )
         baseline, std = nmd.get_bond_length_changes_baseline_and_std(
             non_reactive_bonds=[(0, 1), (1, 2), (4, 7), (4, 8), (3, 6), (3, 4)],
@@ -762,7 +751,12 @@ class TestNMD(unittest.TestCase):
         self.assertAlmostEqual(bond_length, 0.9778, 4)
 
     def test_classic_intra_h_migration_through_all_major_functions(self):
-        """Test the intermediate stages the nmd module takes for processing the classic intra H migration reaction."""
+        """Test the intermediate stages the nmd module takes for processing the classic intra H migration reaction.
+
+        The reactive bond lengths change by more than an Angstrom while the spectator bonds move by
+        about a hundredth of one, so the resulting sigma clears SIGMA_THRESHOLD by over an order of
+        magnitude.
+        """
         xyz_path = os.path.join(ARC_TESTING_PATH, 'composite', 'C3H7', 'TS3.log')
         standard_ts_orientation_xyz = check_xyz_dict(xyz_path)
         freqs, nmd_array = parse_normal_mode_displacement(xyz_path)
@@ -791,31 +785,10 @@ class TestNMD(unittest.TestCase):
         xyzs = nmd.get_displaced_xyzs(xyz=standard_ts_orientation_xyz,
                                       amplitude=0.50,
                                       normal_mode_disp=nmd_array[0],
-                                      weights=weights)
-        expected_xyz_0 = {'symbols': ('C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H'), 'isotopes': (12, 12, 12, 1, 1, 1, 1, 1, 1, 1),
-                          'coords': ((-1.279906, -0.191149, -0.024558),
-                                     (0.1099180323027551, 0.49975249192431126, 0.12895004845413263),
-                                     (1.3528900161513775, -0.3071185242270663, -0.1597255565298214),
-                                     (0.0968305244601456, 1.5411634266195633, -0.2957935733804368),
-                                     (-1.269506, -1.096592, 0.5866444755398543),
-                                     (-1.5148619510797088, -0.5003619510797088, -1.049451),
-                                     (0.39647842088762386, 0.5475917474674257, 1.0661361467608736),
-                                     (-2.096169, 0.442456, 0.330967),
-                                     (1.2893590489202913, -1.3465650489202914, -0.0030494266195631933),
-                                     (2.2374925733804365, 0.228642, -0.36722042661956317))}
-        expected_xyz_1 = {'symbols': ('C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H'), 'isotopes': (12, 12, 12, 1, 1, 1, 1, 1, 1, 1),
-                          'coords': ((-1.279906, -0.191149, -0.024558),
-                                     (-0.028646032302755094, 0.5343935080756888, -0.07889604845413262),
-                                     (1.2836079838486225, -0.2031954757729337, 0.08276155652982141),
-                                     (0.0867914755398544, 1.5712805733804367, -0.2656764266195632),
-                                     (-1.269506, -1.096592, 0.5966835244601456),
-                                     (-1.5349400489202913, -0.5204400489202912, -1.049451),
-                                     (1.2497975791123763, 0.03560025253257432, 1.0059018532391264),
-                                     (-2.096169, 0.442456, 0.330967),
-                                     (1.2692809510797087, -1.3264869510797088, -0.033166573380436805),
-                                     (2.207375426619563, 0.228642, -0.3973375733804368))}
-        self.assertTrue(almost_equal_coords(xyzs[0], expected_xyz_0))
-        self.assertTrue(almost_equal_coords(xyzs[1], expected_xyz_1))
+                                      )
+        base = xyz_to_np_array(standard_ts_orientation_xyz)
+        np.testing.assert_allclose(xyz_to_np_array(xyzs[0]), base - 0.50 * nmd_array[0], atol=1e-10)
+        np.testing.assert_allclose(xyz_to_np_array(xyzs[1]), base + 0.50 * nmd_array[0], atol=1e-10)
         reactive_bonds = [(1, 6), (2, 6)]
         reactive_bonds_diffs, report = nmd.get_bond_length_changes(bonds=reactive_bonds,
                                                                    xyzs=xyzs,
@@ -824,8 +797,8 @@ class TestNMD(unittest.TestCase):
                                                                    return_none_if_change_is_insignificant=True,
                                                                    considered_reactive=True,
                                                                    )
-        self.assertAlmostEqual(reactive_bonds_diffs[0], 1.43238515, places=5)
-        self.assertAlmostEqual(reactive_bonds_diffs[1], 1.52941596, places=5)
+        self.assertAlmostEqual(reactive_bonds_diffs[0], 1.11199838, places=5)
+        self.assertAlmostEqual(reactive_bonds_diffs[1], 1.18227294, places=5)
 
         rxn = ARCReaction(r_species=[ARCSpecies(label='iC3H7', smiles='C[CH]C',
                                                 xyz=os.path.join(ARC_TESTING_PATH, 'composite', 'C3H7', 'iC3H7.gjf'))],
@@ -841,30 +814,28 @@ class TestNMD(unittest.TestCase):
                                                                      xyzs=xyzs,
                                                                      weights=weights,
                                                                      )
-        self.assertAlmostEqual(baseline, 0.0700999, 4)
-        self.assertAlmostEqual(std, 0.0921143, 4)
+        self.assertAlmostEqual(baseline, 0.0127989, 4)
+        self.assertAlmostEqual(std, 0.0090099, 4)
         min_reactive_bond_diff = np.min(reactive_bonds_diffs)
         sigma = (min_reactive_bond_diff - baseline) / std
-        self.assertAlmostEqual(float(sigma), 14.7891, 4)
+        self.assertGreater(float(sigma), 10 * nmd.SIGMA_THRESHOLD)
 
     def test_get_displaced_xyzs(self):
         """Test the get_displaced_xyzs() function."""
         xyzs = nmd.get_displaced_xyzs(xyz=self.xyz_1,
                                       amplitude=0.25,
                                       normal_mode_disp=self.nmd_1,
-                                      weights=self.weights_1,
                                       )
-        self.assertTrue(almost_equal_coords(xyzs[0], self.displaced_xyz_3[0]))
-        self.assertTrue(almost_equal_coords(xyzs[1], self.displaced_xyz_3[1]))
+        base = xyz_to_np_array(self.xyz_1)
+        np.testing.assert_allclose(xyz_to_np_array(xyzs[0]), base - 0.25 * self.nmd_1, atol=1e-10)
+        np.testing.assert_allclose(xyz_to_np_array(xyzs[1]), base + 0.25 * self.nmd_1, atol=1e-10)
 
         normal_mode_disp = np.array([[-0.06, 0.04, 0.01], [-0., -0.03, -0.01], [0.08, 0., 0.02],
                                      [-0.02, 0.04, -0.02], [-0., -0.03, 0.01], [0.14, -0.05, 0.06],
                                      [0.04, -0.07, 0.01], [0.96, -0.16, 0.02], [0.04, -0.06, -0.01]])
-        weights = np.array([[1.], [1.], [1.], [1.], [1.], [1.], [1.], [1.], [1.]])
         xyzs = nmd.get_displaced_xyzs(xyz=self.ts_2_xyz,
                                       amplitude=0.3,
                                       normal_mode_disp=normal_mode_disp,
-                                      weights=weights,
                                       )
         expected_xyzs = ({'symbols': ('O', 'O', 'H', 'N', 'N', 'H', 'H', 'H', 'H'),
                           'isotopes': (16, 16, 1, 14, 14, 1, 1, 1, 1),
@@ -882,6 +853,58 @@ class TestNMD(unittest.TestCase):
                                      (1.154454, -0.932148, 1.085425))})
         self.assertEqual(xyzs[0], expected_xyzs[0])
         self.assertEqual(xyzs[1], expected_xyzs[1])
+
+    def test_shipped_amplitude_separates_the_correct_ts_from_wrong_saddle_points(self):
+        """Test that the shipped amplitude accepts the correct C3H7 TS and rejects wrong saddle points.
+
+        The amplitude sets the size of the probe step, and the reactive bond change is compared against
+        a fixed fraction of the bond length, so too small a step reports a real reactive mode as
+        insignificant and too large a step admits saddle points that are not the reaction's TS.
+        """
+        base_path = os.path.join(ARC_TESTING_PATH, 'composite', 'C3H7')
+        rxn = ARCReaction(r_species=[ARCSpecies(label='iC3H7', smiles='C[CH]C',
+                                                xyz=os.path.join(base_path, 'iC3H7.gjf'))],
+                          p_species=[ARCSpecies(label='nC3H7', smiles='[CH2]CC',
+                                                xyz=os.path.join(base_path, 'nC3H7.gjf'))])
+        for label, expected in [('TS3', True), ('TS4', False), ('TS7', False)]:
+            log_path = os.path.join(base_path, f'{label}.log')
+            self.generic_job.local_path_to_output_file = log_path
+            rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=log_path)
+            valid = nmd.analyze_ts_normal_mode_displacement(reaction=rxn,
+                                                            job=self.generic_job,
+                                                            amplitude=nmd.DEFAULT_AMPLITUDE)
+            self.assertEqual(valid, expected, msg=f'{label} at amplitude {nmd.DEFAULT_AMPLITUDE}')
+
+    def test_get_displaced_xyzs_conserves_the_center_of_mass(self):
+        """Test that get_displaced_xyzs() does not translate the center of mass of a real TS."""
+        freq_log = os.path.join(ARC_TESTING_PATH, 'freq', 'TS_CH4_OH.log')
+        freqs, normal_mode_disp = parse_normal_mode_displacement(log_file_path=freq_log)
+        self.assertLess(freqs[0], 0)
+        xyz = parse_geometry(log_file_path=freq_log)
+        masses = np.array([get_element_mass(symbol)[0] for symbol in xyz['symbols']]).reshape(-1, 1)
+
+        def center_of_mass(coords):
+            return (masses * coords).sum(axis=0) / masses.sum()
+
+        xyzs = nmd.get_displaced_xyzs(xyz=xyz, amplitude=0.25, normal_mode_disp=normal_mode_disp[0])
+        com_0 = center_of_mass(xyz_to_np_array(xyz))
+        for displaced in xyzs:
+            shift = get_vector_length(center_of_mass(xyz_to_np_array(displaced)) - com_0)
+            self.assertLess(shift, 5e-3)
+
+    def test_get_displaced_xyzs_moves_heavy_atoms_less_than_hydrogens(self):
+        """Test that get_displaced_xyzs() reproduces the per-atom amplitudes of an H-transfer mode."""
+        freq_log = os.path.join(ARC_TESTING_PATH, 'freq', 'TS_CH4_OH.log')
+        freqs, normal_mode_disp = parse_normal_mode_displacement(log_file_path=freq_log)
+        xyz = parse_geometry(log_file_path=freq_log)
+        xyzs = nmd.get_displaced_xyzs(xyz=xyz, amplitude=0.25, normal_mode_disp=normal_mode_disp[0])
+        shifts = [get_vector_length(v) for v in xyz_to_np_array(xyzs[1]) - xyz_to_np_array(xyz)]
+        symbols = xyz['symbols']
+        carbon_index = symbols.index('C')
+        carbon_shift = shifts[carbon_index]
+        max_h_shift = max(shift for shift, symbol in zip(shifts, symbols) if symbol == 'H')
+        self.assertLess(carbon_shift, max_h_shift)
+        self.assertAlmostEqual(carbon_shift, 0.25 * get_vector_length(normal_mode_disp[0][carbon_index]), places=10)
 
     def test_find_equivalent_atoms(self):
         """Test the find_equivalent_atoms() function."""
@@ -967,7 +990,7 @@ class TestNMD(unittest.TestCase):
         freqs, normal_mode_disp = parse_normal_mode_displacement(log_file_path=freq_log)
         weights = nmd.get_weights_from_xyz(xyz=self.ts_1_xyz, weights=True)
         xyzs = nmd.get_displaced_xyzs(xyz=self.ts_1_xyz, amplitude=0.25,
-                                       normal_mode_disp=normal_mode_disp[0], weights=weights)
+                                       normal_mode_disp=normal_mode_disp[0])
         formed_bonds, broken_bonds = self.rxn_1.get_formed_and_broken_bonds()
         # Valid TS: formed and broken bonds move in opposite directions
         self.assertTrue(nmd.check_bond_directionality(
@@ -982,7 +1005,7 @@ class TestNMD(unittest.TestCase):
         freqs, normal_mode_disp = parse_normal_mode_displacement(log_file_path=freq_log)
         weights = nmd.get_weights_from_xyz(xyz=self.ts_1_xyz, weights=True)
         xyzs = nmd.get_displaced_xyzs(xyz=self.ts_1_xyz, amplitude=0.25,
-                                       normal_mode_disp=normal_mode_disp[0], weights=weights)
+                                       normal_mode_disp=normal_mode_disp[0])
         formed_bonds, broken_bonds = self.rxn_1.get_formed_and_broken_bonds()
         # Trick: swap formed and broken labels so they now have the same sign
         # (what was a "formed" bond with positive delta is now labeled "broken" -> both positive)
@@ -995,7 +1018,7 @@ class TestNMD(unittest.TestCase):
         freqs, normal_mode_disp = parse_normal_mode_displacement(log_file_path=freq_log)
         weights = nmd.get_weights_from_xyz(xyz=self.ts_1_xyz, weights=True)
         xyzs = nmd.get_displaced_xyzs(xyz=self.ts_1_xyz, amplitude=0.25,
-                                       normal_mode_disp=normal_mode_disp[0], weights=weights)
+                                       normal_mode_disp=normal_mode_disp[0])
         formed_bonds, broken_bonds = self.rxn_1.get_formed_and_broken_bonds()
         # Empty bonds -> True (no check needed)
         self.assertTrue(nmd.check_bond_directionality(
@@ -1018,7 +1041,7 @@ class TestNMD(unittest.TestCase):
         freqs, nmd_array = parse_normal_mode_displacement(xyz_path)
         weights = nmd.get_weights_from_xyz(standard_ts_orientation_xyz)
         xyzs = nmd.get_displaced_xyzs(xyz=standard_ts_orientation_xyz, amplitude=0.25,
-                                       normal_mode_disp=nmd_array[0], weights=weights)
+                                       normal_mode_disp=nmd_array[0])
         rxn = ARCReaction(r_species=[ARCSpecies(label='iC3H7', smiles='C[CH]C',
                                                 xyz=os.path.join(ARC_TESTING_PATH, 'composite', 'C3H7', 'iC3H7.gjf'))],
                           p_species=[ARCSpecies(label='nC3H7', smiles='[CH2]CC',
@@ -1035,7 +1058,7 @@ class TestNMD(unittest.TestCase):
         weights = nmd.get_weights_from_xyz(xyz=self.ts_2_xyz, weights=False)
         freqs, normal_mode_disp = parse_normal_mode_displacement(log_file_path=self.freq_log_path_2)
         xyzs = nmd.get_displaced_xyzs(xyz=self.ts_2_xyz, amplitude=0.25,
-                                       normal_mode_disp=normal_mode_disp[0], weights=weights)
+                                       normal_mode_disp=normal_mode_disp[0])
         # Get the raw diffs for the non-reactive bonds
         non_reactive_bonds = [(0, 1), (1, 2), (4, 7), (4, 8), (3, 6), (3, 4)]
         diffs, _ = nmd.get_bond_length_changes(bonds=non_reactive_bonds, xyzs=xyzs, weights=None)
@@ -1053,7 +1076,7 @@ class TestNMD(unittest.TestCase):
         weights = nmd.get_weights_from_xyz(xyz=self.ts_2_xyz, weights=False)
         freqs, normal_mode_disp = parse_normal_mode_displacement(log_file_path=self.freq_log_path_2)
         xyzs = nmd.get_displaced_xyzs(xyz=self.ts_2_xyz, amplitude=0.25,
-                                       normal_mode_disp=normal_mode_disp[0], weights=weights)
+                                       normal_mode_disp=normal_mode_disp[0])
         baseline, std = nmd.get_bond_length_changes_baseline_and_std(
             non_reactive_bonds=[], xyzs=xyzs)
         self.assertIsNone(baseline)

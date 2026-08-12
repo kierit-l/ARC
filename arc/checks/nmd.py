@@ -23,11 +23,12 @@ logger = get_logger()
 SIGMA_THRESHOLD = 3.0
 STD_FLOOR = 1e-4
 DIRECTIONALITY_MIN_DELTA = 0.005
+DEFAULT_AMPLITUDE = 0.9
 
 
 def analyze_ts_normal_mode_displacement(reaction: ARCReaction,
                                         job: JobAdapter | None,
-                                        amplitude: float | list = 0.25,
+                                        amplitude: float | list = DEFAULT_AMPLITUDE,
                                         weights: bool | np.ndarray = True,
                                         ) -> bool | None:
     """
@@ -41,7 +42,8 @@ def analyze_ts_normal_mode_displacement(reaction: ARCReaction,
         job (JobAdapter): The frequency job object instance that points to the respective log file.
         amplitude (float | list): The amplitude of the normal mode displacement motion to check.
                                         If a list, all possible results are returned.
-        weights (bool | np.ndarray): Whether to use weights for the displacement.
+        weights (bool | np.ndarray): Per-atom weights. They are applied to the bond lengths that are
+                                         compared, and are not applied to the normal mode displacement.
                                          If ``False``, use ones as weights. If ``True``, use sqrt of atom masses.
                                          If an array, use the array values it as individual weights per atom.
 
@@ -88,7 +90,7 @@ def analyze_ts_normal_mode_displacement(reaction: ARCReaction,
     for amp in amplitude_list:
         if not amp:
             continue
-        xyzs = get_displaced_xyzs(xyz=ts_xyz, amplitude=amp, normal_mode_disp=normal_mode_disp[0], weights=weights_array)
+        xyzs = get_displaced_xyzs(xyz=ts_xyz, amplitude=amp, normal_mode_disp=normal_mode_disp[0])
 
         nmd_correct = is_nmd_correct_for_any_mapping(
             reaction=reaction,
@@ -403,7 +405,7 @@ def get_weights_from_xyz(xyz: dict,
 
     Args:
         xyz (dict): The Cartesian coordinates.
-        weights (bool | np.ndarray): Whether to use weights for the displacement.
+        weights (bool | np.ndarray): Which per-atom weights to return.
                                          If ``False``, use ones as weights. If ``True``, use sqrt of atom masses.
                                          If an array, use it as weights.
 
@@ -428,24 +430,25 @@ def get_weights_from_xyz(xyz: dict,
 def get_displaced_xyzs(xyz: dict,
                        amplitude: float,
                        normal_mode_disp: np.ndarray,
-                       weights: np.ndarray,
                        ) -> tuple[dict, dict]:
     """
     Get the Cartesian coordinates of the TS displaced along a normal mode.
+
+    The normal mode displacements reported by an ESS are Cartesian displacements. They are added to the
+    Cartesian coordinates as reported, and no per-atom weight is applied to them.
 
     Args:
         xyz (dict): The Cartesian coordinates.
         amplitude (float): The amplitude of the displacement.
         normal_mode_disp (np.ndarray): The normal mode displacement matrix corresponding to the imaginary frequency.
-        weights (np.ndarray): The weights for the atoms.
 
     Returns:
         tuple[dict, dict]: The Cartesian coordinates of the TS displaced along the normal mode.
     """
     np_coords = xyz_to_np_array(xyz)
-    xyz_1 = xyz_from_data(coords=np_coords - amplitude * normal_mode_disp * weights,
+    xyz_1 = xyz_from_data(coords=np_coords - amplitude * normal_mode_disp,
                           symbols=xyz['symbols'], isotopes=xyz['isotopes'])
-    xyz_2 = xyz_from_data(coords=np_coords + amplitude * normal_mode_disp * weights,
+    xyz_2 = xyz_from_data(coords=np_coords + amplitude * normal_mode_disp,
                           symbols=xyz['symbols'], isotopes=xyz['isotopes'])
     return xyz_1, xyz_2
 
