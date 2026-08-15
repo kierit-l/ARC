@@ -263,23 +263,26 @@ class ASEAdapter(JobAdapter):
     def execute_queue(self) -> None:
         """
         Execute a job to the server's queue.
+
+        ``set_files()`` wrote the files and ``JobAdapter.execute()`` uploaded them, so all that is
+        left here is the submission itself, through the same path every other adapter uses.
         """
-        self.write_input_file()
-        self.write_submit_script()
-        self.set_files()
-        if self.server_adapter is not None:
-            for file_dict in self.files_to_upload:
-                self.server_adapter.upload_file(remote_path=file_dict['remote'],
-                                               local_path=file_dict['local'])
-            self.server_adapter.submit_job(self.remote_path)
+        self.legacy_queue_execution()
 
     def set_files(self) -> None:
         """
-        Set files to be uploaded and downloaded.
+        Set files to be uploaded and downloaded. Writes the files if needed.
         """
         # 1. Upload
         if self.execution_type != 'incore':
+            # ``JobAdapter.execute()`` calls ``upload_files()`` *before* ``execute_queue()``, and
+            # ``_initialize_adapter()`` calls this method while the job is being constructed, so a
+            # queue job's files have to be written here - as the Gaussian, Orca and xTB adapters do
+            # - or the upload raises "InputError: Cannot upload a non-existing file".
+            # An incore job is not uploaded and writes its input in ``execute_incore()``.
+            self.write_submit_script()
             self.files_to_upload.append(self.get_file_property_dictionary(file_name='submit.sh'))
+            self.write_input_file()
             self.files_to_upload.append(self.get_file_property_dictionary(file_name='input.yml'))
             self.files_to_upload.append(self.get_file_property_dictionary(file_name='ase_script.py',
                                                                          local=self.script_path))
@@ -403,8 +406,10 @@ class ASEAdapter(JobAdapter):
             command = f'{python_executable} "$JOB_DIR/ase_script.py" --yml_path "$JOB_DIR"'
             content = self.get_queue_submit_script(command=command, config=config, cluster_soft=cluster_soft)
         else:
-            remote_script_path = os.path.join(self.remote_path, 'ase_script.py')
-            command = f"{python_executable} {remote_script_path} --yml_path {self.remote_path}"
+            # A job with no server (and hence no remote path) runs out of its local directory.
+            path = self.remote_path or self.local_path
+            remote_script_path = os.path.join(path, 'ase_script.py')
+            command = f"{python_executable} {remote_script_path} --yml_path {path}"
             content = f"#!/bin/bash\n\n{command}\n"
         with open(os.path.join(self.local_path, 'submit.sh'), 'w') as f:
             f.write(content)

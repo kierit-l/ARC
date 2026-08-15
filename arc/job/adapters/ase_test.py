@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
-from arc.job.adapters.ase_adapter import ASEAdapter
+from arc.job.adapters.ase_adapter import ASEAdapter, servers
 from arc.species.species import ARCSpecies
 from arc.job.adapters.scripts.ase_script import to_kJmol, numpy_vibrational_analysis, is_linear
 
@@ -101,6 +101,44 @@ class TestASEAdapter(unittest.TestCase):
         self.assertTrue(any('input.yml' in f['local'] for f in self.job_2.files_to_upload))
         self.assertTrue(any('ase_script.py' in f['local'] for f in self.job_2.files_to_upload))
         self.assertTrue(any('output.yml' in f['local'] for f in self.job_2.files_to_download))
+
+    def test_set_files_writes_the_files_of_a_queue_job(self):
+        """Test that constructing a queue job already writes its submit script and input file"""
+        # JobAdapter.execute() calls upload_files() before execute_queue(), so the files must be on
+        # disk once the job object exists, not when it is executed.
+        xyz = {'symbols': ('O', 'H', 'H'),
+               'isotopes': (16, 1, 1),
+               'coords': ((0.0, 0.0, 0.0), (0.0, 0.75, 0.58), (0.0, -0.75, 0.58))}
+        fake_server = {'test_server': {'cluster_soft': 'PBS', 'un': 'test_user'}}
+        # arc.job.adapter and arc.job.adapters.ase_adapter share this one dict object.
+        with patch.dict(servers, fake_server):
+            job_3 = ASEAdapter(execution_type='queue',
+                               job_type='directed_scan',
+                               project='test_3',
+                               project_directory=os.path.join(self.project_directory, 'test_3'),
+                               species=[ARCSpecies(label='H2O', xyz=xyz)],
+                               args={'keyword': {'calculator': 'xtb'},
+                                     'block': {'queue': 'test_q',
+                                               'env_setup': 'conda activate uma_env',
+                                               'python': '/remote/python'}},
+                               server='test_server',
+                               testing=True)
+        submit_path = os.path.join(job_3.local_path, 'submit.sh')
+        self.assertTrue(os.path.isfile(submit_path))
+        self.assertTrue(os.path.isfile(os.path.join(job_3.local_path, 'input.yml')))
+        # Every file the job says it will upload must exist, or ssh.upload_file() raises an InputError.
+        for file_dict in job_3.files_to_upload:
+            self.assertTrue(os.path.isfile(file_dict['local']), msg=f"missing {file_dict['file_name']}")
+        with open(submit_path, 'r') as f:
+            content = f.read()
+        self.assertIn('#PBS -q test_q', content)
+        self.assertIn('conda activate uma_env', content)
+        self.assertIn('/remote/python', content)
+
+    def test_set_files_does_not_write_for_an_incore_job(self):
+        """Test that an incore job writes no submit script (it writes its input when it executes)"""
+        self.assertFalse(os.path.isfile(os.path.join(self.job_1.local_path, 'submit.sh')))
+        self.assertTrue(all('submit.sh' not in f['local'] for f in self.job_1.files_to_upload))
 
     def test_parse_results(self):
         """Test parsing dummy output YAML back into object attributes"""
