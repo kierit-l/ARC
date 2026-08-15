@@ -14,6 +14,8 @@ from arc.job.factory import register_job_adapter
 from arc.imports import settings
 from arc.settings.settings import ARC_PYTHON, UMA_LATEST_MODEL, find_executable
 
+servers = settings['servers']
+
 if TYPE_CHECKING:
     from arc.level import Level
     from arc.species.species import ARCSpecies
@@ -188,6 +190,25 @@ class ASEAdapter(JobAdapter):
             
         return ARC_PYTHON or 'python'
 
+    def determine_constraints(self) -> List[Tuple[List[int], float]]:
+        """
+        Determine the internal coordinate constraints to apply.
+
+        A directed rotor scan is spawned by the Scheduler as one constrained optimization per
+        dihedral point, but ``Scheduler.run_job()`` always passes ``constraints=None`` and hands the
+        adapter ``torsions`` + ``dihedrals`` instead. Without translating those into a constraint the
+        "scan" is an unconstrained optimization repeated at every point, and every point relaxes back
+        to the same minimum, giving a flat V(phi). Torsions are 0-indexed; ARC constraints are
+        1-indexed (as in the xTB and Gaussian adapters).
+
+        Returns:
+            List[Tuple[List[int], float]]: The constraints, as (1-indexed atom indices, value) pairs.
+        """
+        if self.constraints or self.job_type != 'directed_scan' or not self.torsions or not self.dihedrals:
+            return self.constraints
+        return [([index + 1 for index in torsion], dihedral)
+                for torsion, dihedral in zip(self.torsions, self.dihedrals)]
+
     def write_input_file(self) -> None:
         """
         Write the input file for ase_script.py.
@@ -198,7 +219,7 @@ class ASEAdapter(JobAdapter):
             'charge': self.charge,
             'multiplicity': self.multiplicity,
             'is_ts': self.species[0].is_ts if self.species else False,
-            'constraints': self.constraints,
+            'constraints': self.determine_constraints(),
             'irc_direction': self.irc_direction,
             'settings': self.determine_settings(),
         }
@@ -277,13 +298,114 @@ class ASEAdapter(JobAdapter):
         """
         pass
 
+    def determine_submit_config(self) -> dict:
+        """
+        Determine the cluster submission knobs for this job, taken from the level's ``args['block']``.
+
+        Recognized keys (all optional):
+
+        - ``env_setup``: shell lines to run on the compute node before the ASE script, e.g.
+          ``conda activate uma_env``. Note that ARC lowercases level args, so a case-sensitive
+          module name must be sourced from a file on the server rather than written inline.
+        - ``gpu_resource``: a scheduler GPU request, appended to the PBS ``select`` statement
+          (e.g. ``ngpus=1``) or used as the Slurm ``--gres`` value (e.g. ``gpu:1``).
+        - ``python``: the python executable **on the server**. ``self.python_executable`` is
+          resolved against the ARC host's conda envs and generally does not exist on a remote server.
+        - ``queue``: the queue to submit to, if not already set on the job or in the server settings.
+
+        Returns:
+            dict: The resolved submit configuration.
+        """
+        block = (self.args or dict()).get('block', dict()) or dict()
+        default_queue, _ = next(iter(servers.get(self.server, dict()).get('queues', dict()).items()), (None, None))
+        return {'queue': self.queue or block.get('queue') or default_queue,
+                'env_setup': block.get('env_setup', ''),
+                'gpu_resource': block.get('gpu_resource', ''),
+                'python': block.get('python', ''),
+                }
+
+    def get_queue_submit_script(self, command: str, config: dict, cluster_soft: str) -> str:
+        """
+        Compose a cluster submit script for a queue-executed ASE job.
+
+        Args:
+            command (str): The command running the ASE script on the compute node.
+            config (dict): The output of ``determine_submit_config()``.
+            cluster_soft (str): The lowercased cluster software name ('pbs' or 'slurm').
+
+        Returns:
+            str: The submit script content.
+        """
+        memory = int(self.submit_script_memory) if isinstance(self.submit_script_memory, (int, float)) \
+            else self.submit_script_memory
+        if cluster_soft == 'pbs':
+            select = f'select=1:ncpus={self.cpu_cores}:mem={memory}mb'
+            if config['gpu_resource']:
+                select += f":{config['gpu_resource']}"
+            directives = [f'#PBS -N {self.job_server_name}']
+            if config['queue']:
+                directives.append(f"#PBS -q {config['queue']}")
+            directives += [f'#PBS -l {select}', '#PBS -o out.txt', '#PBS -e err.txt']
+        else:
+            directives = [f'#SBATCH -J {self.job_server_name}', '#SBATCH -N 1',
+                          f'#SBATCH -n {self.cpu_cores}', f'#SBATCH --mem-per-cpu={memory}',
+                          '#SBATCH -o out.txt', '#SBATCH -e err.txt']
+            if config['queue']:
+                directives.insert(1, f"#SBATCH -p {config['queue']}")
+            if config['gpu_resource']:
+                directives.append(f"#SBATCH --gres={config['gpu_resource']}")
+        return '\n'.join(['#!/bin/bash -l', ''] + directives + [
+            '',
+            '. ~/.bashrc',
+            '',
+            f'cd "{self.remote_path}"',
+            'JOB_DIR="$(pwd)"  # absolute path (the path above is relative to the remote home, '
+            'where the job starts)',
+            '',
+            # Pin the numerical thread pools to the cores the scheduler actually granted. Torch and
+            # NumPy otherwise size their pools from the whole node, oversubscribing a shared node and
+            # making any timing measured here meaningless.
+            f'export OMP_NUM_THREADS={self.cpu_cores}',
+            f'export MKL_NUM_THREADS={self.cpu_cores}',
+            f'export OPENBLAS_NUM_THREADS={self.cpu_cores}',
+            '',
+            config['env_setup'],
+            '',
+            'touch initial_time',
+            '',
+            command,
+            '',
+            'touch final_time',
+            '',
+        ])
+
     def write_submit_script(self) -> None:
         """
         Write the submission script.
+
+        An incore job only has to invoke the ASE script. A queue job additionally needs cluster
+        scheduler directives, an environment setup preamble (``conda activate uma_env`` for UMA), a
+        server-side python executable, and - for a GPU run - a GPU resource request; a bare
+        ``#!/bin/bash`` script carries none of those and lands on the queue's defaults with a python
+        path that only exists on the ARC host. See ``determine_submit_config()`` for the knobs.
         """
-        remote_script_path = os.path.join(self.remote_path, 'ase_script.py')
-        command = f"{self.python_executable} {remote_script_path} --yml_path {self.remote_path}"
-        content = f"#!/bin/bash\n\n{command}\n"
+        config = self.determine_submit_config()
+        cluster_soft = servers.get(self.server, dict()).get('cluster_soft', '').lower() \
+            if self.server is not None else ''
+        queue_job = self.execution_type != 'incore' and cluster_soft in ('pbs', 'slurm')
+        if queue_job and not config['python']:
+            logger.warning(f"Job {self.job_name} is submitted to {self.server}, but no server-side python "
+                           f"was given in args['block']['python']; falling back to {self.python_executable}, "
+                           f"which was resolved on this machine and may not exist there.")
+        python_executable = config['python'] or self.python_executable
+        if queue_job:
+            # The script cd's into the job directory, so address the ASE script relative to it.
+            command = f'{python_executable} "$JOB_DIR/ase_script.py" --yml_path "$JOB_DIR"'
+            content = self.get_queue_submit_script(command=command, config=config, cluster_soft=cluster_soft)
+        else:
+            remote_script_path = os.path.join(self.remote_path, 'ase_script.py')
+            command = f"{python_executable} {remote_script_path} --yml_path {self.remote_path}"
+            content = f"#!/bin/bash\n\n{command}\n"
         with open(os.path.join(self.local_path, 'submit.sh'), 'w') as f:
             f.write(content)
 
