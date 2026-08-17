@@ -54,6 +54,8 @@ EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 
 FULL_CIRCLE = 360.0
 HALF_CIRCLE = 180.0
 
+TS_IRC_FAILED_MARKER = 'INVALID TS (failed IRC validation)'
+
 default_job_types, servers, supported_ess = settings['default_job_types'], settings['servers'], settings['supported_ess']
 
 
@@ -1932,6 +1934,58 @@ def convert_to_hours(time_str:str) -> float:
     """
     h, m, s = map(int, time_str.split(':'))
     return h + m / 60 + s / 3600
+
+
+def is_ts_check_exempt(check: str,
+                       ts_checks: dict,
+                       ) -> bool:
+    """
+    Determine whether a failed TS check is exempt, i.e., does not count as a TS validation failure.
+
+    The only exemption is 'e_elect': the electronic-energy barrier check is superseded by the
+    zero-point-corrected 'E0' check, so a failed 'e_elect' is excused once 'E0' passed.
+    'E0' is looked up with ``dict.get()``, so a ``ts_checks`` dictionary that has no 'E0' key
+    yields ``False`` (not exempt) instead of raising a ``KeyError``.
+
+    Args:
+        check (str): The key of the ``ts_checks`` entry being evaluated.
+        ts_checks (dict): The ``ts_checks`` dictionary of the TS species.
+
+    Returns:
+        bool: Whether a failed ``check`` is exempt.
+    """
+    return check == 'e_elect' and bool(ts_checks.get('E0'))
+
+
+def get_ts_validation_comment(ts_species: 'ARCSpecies | None') -> str | None:
+    """
+    Get a human-readable marker describing a positively-failed TS validation.
+
+    Only a ``ts_checks['IRC']`` value of ``False`` (checked and failed) produces a marker.
+    A value of ``None`` means the IRC check was not performed (e.g., IRC was not requested,
+    or the reaction connectivity was unavailable) and is treated as unknown, not as a failure.
+
+    The marker names any other TS check that also failed, applying the same exemption as
+    ``ts_passed_checks()``: a ``False`` 'e_elect' is not reported once 'E0' passed.
+
+    Args:
+        ts_species (ARCSpecies, optional): The TS species of the reaction the rate was computed for.
+
+    Returns:
+        str | None: The marker, or ``None`` if the TS did not positively fail the IRC check.
+    """
+    ts_checks = getattr(ts_species, 'ts_checks', None) or dict()
+    if ts_checks.get('IRC', None) is not False:
+        return None
+    comment = f'{TS_IRC_FAILED_MARKER}: the optimized IRC endpoints of this TS do not correspond to the ' \
+              f'reactants and products of this reaction, therefore this rate coefficient does not describe ' \
+              f'this reaction and must not be used.'
+    other_failed_checks = sorted(key for key, val in ts_checks.items()
+                                 if key not in ['IRC', 'warnings'] and val is False
+                                 and not is_ts_check_exempt(key, ts_checks))
+    if other_failed_checks:
+        comment += f' Additional TS checks that failed: {", ".join(other_failed_checks)}.'
+    return comment
 
 
 def calculate_arrhenius_rate_coefficient(A: int | float | Sequence[float] | np.ndarray,
