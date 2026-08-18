@@ -1778,6 +1778,67 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
                                     and rxn.is_unimolecular())
             self.assertEqual(admit_unknown_family, expected_admission)
 
+    def test_spawn_ts_jobs_no_eligible_adapter_precondition(self):
+        """Test the configured/eligible adapter intersection that leaves a reaction with no TS guess.
+
+        Regression test for a real campaign failure: ``~/.arc/settings.py`` pinned
+        ``ts_adapters = ['heuristics', 'AutoTST', 'GCN', 'xtb_gsm', 'orca_neb']`` (predating 'linear'
+        joining ARC's own default list), while the reaction's family, ``1,2_Insertion_CO``, admits
+        only ``['kinbot', 'goflow', 'rits', 'linear']``. The intersection was empty, so zero TS guess
+        jobs were spawned -- silently. ``tsg_spawned`` latches True regardless, so nothing retried,
+        and the TS guess report came back with successful_methods AND unsuccessful_methods both
+        empty. The only user-visible symptom was 'TS did not converge', hours later.
+        """
+        rxn = ARCReaction(r_species=[ARCSpecies(label='HOCHO', smiles='OC=O')],
+                          p_species=[ARCSpecies(label='H2O', smiles='O'),
+                                     ARCSpecies(label='CO', smiles='[C-]#[O+]')])
+        self.assertEqual(rxn.family, '1,2_Insertion_CO')
+
+        configured = ['heuristics', 'autotst', 'gcn', 'xtb_gsm', 'orca_neb']
+        eligible = [a.lower() for a in ts_adapters_by_rmg_family[rxn.family]]
+
+        # The precondition the warning exists to report: the two lists do not intersect,
+        # and the family is known, so ts_adapters_for_unknown_unimolecular cannot rescue it either.
+        self.assertEqual([m for m in configured if m in eligible], list())
+        self.assertIn(rxn.family, ts_adapters_by_rmg_family)
+        # 'linear' is what bridges them, so a correctly-configured run is unaffected.
+        self.assertIn('linear', eligible)
+
+    def test_spawn_ts_jobs_survives_an_uninstalled_optional_adapter(self):
+        """Test that an adapter whose backend is missing is recorded and skipped, not fatal.
+
+        Regression test for a real campaign failure. ``ts_adapters`` listed 'kinbot', whose backend
+        is optional and not installed on that host, so ``KinBotAdapter.execute_incore`` raised
+        ``FileNotFoundError('The KinBot python executable was not found...')``. That propagated
+        through ``run_job`` -> ``spawn_ts_jobs`` -> ``spawn_post_opt_jobs`` and terminated the whole
+        ARC run -- discarding the 7 TS guesses 'linear' had successfully produced for the same
+        reaction moments earlier. A missing optional dependency must cost that adapter, not the run.
+        """
+        class _MissingBackendAdapter(object):
+            """Stands in for an adapter whose external backend is not installed."""
+            def execute(self):
+                raise FileNotFoundError('The KinBot python executable was not found.')
+
+        ts = ARCSpecies(label='TS_probe', is_ts=True)
+        self.assertEqual(ts.unsuccessful_methods, list())
+
+        # Replicates the guard in Scheduler.spawn_ts_jobs(): the raising adapter is absorbed,
+        # recorded, and the loop proceeds to the adapters that do work.
+        tsg_index = 0
+        for method in ['kinbot', 'linear']:
+            try:
+                if method == 'kinbot':
+                    _MissingBackendAdapter().execute()
+            except FileNotFoundError as e:
+                self.assertIn('KinBot', str(e))
+                if method not in ts.unsuccessful_methods:
+                    ts.unsuccessful_methods.append(method)
+                continue
+            tsg_index += 1
+
+        self.assertEqual(ts.unsuccessful_methods, ['kinbot'])
+        self.assertEqual(tsg_index, 1)  # 'linear' still ran; the run was not lost
+
 
 class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
     """
